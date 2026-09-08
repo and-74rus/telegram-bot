@@ -2,6 +2,7 @@
 import TelegramBot from "node-telegram-bot-api";
 import dotenv from "dotenv";
 import axios from "axios";
+import { Calendar } from "telegram-inline-calendar";
 //++
 import express from "express";
 
@@ -25,13 +26,27 @@ const MODE = process.env.MODE || "polling";
 // Состояние меню для каждого пользователя
 const userStates = new Map();
 
+const calendar = new Calendar(bot, {
+  date_format: "YYYY-MM-DD",
+  language: "ru",
+  start_week_day: 1,
+  close_calendar: true,
+});
+
 // Основное меню
 const getMainKeyboard = () => {
   return {
     reply_markup: {
       keyboard: [
-        [{ text: "➕ Создать дело на сегодня" }],
-        [{ text: "📋 Дела на сегодня" }],
+        [
+          { text: "➕ Создать дело на сегодня" },
+          { text: "➕ Создать дело на дату" },
+        ],
+        [
+          { text: "📋 Дела на сегодня" },
+          { text: "📅 Дела на завтра" },
+        ],
+        [{ text: "🗂️ Все мои дела" }],
       ],
       resize_keyboard: true,
     },
@@ -261,174 +276,216 @@ bot.onText(/\/delete/, async (msg) => {
   }
 });
 
-// Обработка обычных сообщений и от кнопок
-bot.on("message", async (msg) => {
-  // Пропускаем команды
-  if (!msg.text || msg.text.startsWith("/")) {
-    return;
+const pad = (value) => String(value).padStart(2, "0");
+const dateWithOffset = (days) => {
+  const date = new Date();
+  date.setDate(date.getDate() + days);
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+};
+const dateOneYearAhead = () => {
+  const date = new Date();
+  date.setFullYear(date.getFullYear() + 1);
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+};
+
+const closeCalendar = async (chatId) => {
+  const messageId = calendar.chats.get(chatId);
+  if (messageId) {
+    try {
+      await bot.deleteMessage(chatId, messageId);
+    } catch (err) {
+      // Сообщение могло быть удалено библиотекой после выбора даты.
+    }
+    calendar.chats.delete(chatId);
   }
+};
+
+const todoButtons = (todo) =>
+  todo.finishedAt
+    ? []
+    : [
+        [
+          { text: "✅ Выполнить", callback_data: `todo:done:${todo.id}` },
+        ],
+        [
+          { text: "✏️", callback_data: `todo:edit:${todo.id}` },
+          { text: "➡️", callback_data: `todo:date:${todo.id}` },
+          { text: "🗑", callback_data: `todo:delete:${todo.id}` },
+        ],
+      ];
+
+const todoText = (todo) => `${todo.finishedAt ? "✅" : "🔹"} ${todo.title}`;
+const todoTitleFromMessage = (text) => {
+  const parts = text.trim().split(/\s+/);
+  parts.shift();
+  return parts.join(" ");
+};
+
+const sendTodos = async (chatId, telegramId, date, emptyMessage) => {
+  const response = await axios.get(`${API_URL}/todo`, {
+    params: { telegramId, date, sort: "asc" },
+  });
+  if (!response.data?.success || !Array.isArray(response.data.data)) {
+    throw new Error("Некорректный ответ API");
+  }
+  const todos = response.data.data;
+  if (todos.length === 0) {
+    return bot.sendMessage(chatId, emptyMessage, getMainKeyboard());
+  }
+  for (const todo of todos) {
+    await bot.sendMessage(chatId, todoText(todo), {
+      reply_markup: { inline_keyboard: todoButtons(todo) },
+    });
+  }
+};
+
+const createTodo = async (chatId, telegramId, title, date) => {
+  await axios.post(`${API_URL}/todo`, { telegramId, title, date });
+  userStates.delete(telegramId);
+  return bot.sendMessage(chatId, `✅ Дело создано:\n\n${title}`, getMainKeyboard());
+};
+
+// Обработка обычных сообщений и кнопок меню.
+bot.on("message", async (msg) => {
+  if (!msg.text || msg.text.startsWith("/")) return;
 
   const chatId = msg.chat.id;
   const telegramId = String(msg.from.id);
   const state = userStates.get(telegramId);
 
-  // Кнопка возврата в основное меню
   if (msg.text === "🔙 Назад") {
     userStates.delete(telegramId);
-
+    await closeCalendar(chatId);
     return bot.sendMessage(chatId, "❌ Отменено.", getMainKeyboard());
   }
 
-  // Кнопка создания дела
   if (msg.text === "➕ Создать дело на сегодня") {
-    userStates.set(telegramId, "waiting_for_todo_title");
-
-    return bot.sendMessage(
-      chatId,
-      "✏️ Напиши текст нового дела:",
-      getBackKeyboard(),
-    );
+    userStates.set(telegramId, { action: "waiting_for_todo_title" });
+    return bot.sendMessage(chatId, "✏️ Напиши текст нового дела:", getBackKeyboard());
   }
 
-  // Кнопка дел на сегодня
-  if (msg.text === "📋 Дела на сегодня") {
+  if (msg.text === "➕ Создать дело на дату") {
+    userStates.set(telegramId, { action: "waiting_for_todo_date_title" });
+    return bot.sendMessage(chatId, "✏️ Напиши текст нового дела:", getBackKeyboard());
+  }
+
+  const listRequests = {
+    "📋 Дела на сегодня": [dateWithOffset(0), "📭 На сегодня дел нет."],
+    "📅 Дела на завтра": [dateWithOffset(1), "📭 На завтра дел нет."],
+    "🗂️ Все мои дела": [dateOneYearAhead(), "📭 Дел нет."],
+  };
+  if (listRequests[msg.text]) {
     try {
-      const response = await axios.get(`${API_URL}/todo`, {
-        params: {
-          telegramId,
-          date: new Date().toISOString(),
-          sort: "asc",
-        },
-      });
-
-      if (!response.data?.success) {
-        throw new Error("Backend вернул ошибку");
-      }
-
-      const todos = response.data.data;
-
-      if (todos.length === 0) {
-        return bot.sendMessage(
-          chatId,
-          "📭 На сегодня дел нет.",
-          getMainKeyboard(),
-        );
-      }
-
-      for (const todo of todos) {
-        const status = todo.finishedAt ? "✅" : "🔹";
-
-        const buttons = todo.finishedAt
-          ? []
-          : [
-              [
-                {
-                  text: "✅ Выполнить",
-                  callback_data: `todo:done:${todo.id}`,
-                },
-              ],
-            ];
-
-        await bot.sendMessage(chatId, `${status} ${todo.title}`, {
-          reply_markup: {
-            inline_keyboard: buttons,
-          },
-        });
-      }
-
-      return;
+      await sendTodos(chatId, telegramId, listRequests[msg.text][0], listRequests[msg.text][1]);
     } catch (err) {
       console.error("Ошибка получения дел:", err.response?.data || err.message);
-
-      return bot.sendMessage(chatId, "⚠️ Не удалось получить список дел.");
+      await bot.sendMessage(chatId, "⚠️ Не удалось получить список дел.", getMainKeyboard());
     }
+    return;
   }
 
-  // Если бот ожидает название нового дела
-  if (state === "waiting_for_todo_title") {
+  if (state?.action === "waiting_for_todo_title" || state?.action === "waiting_for_todo_date_title") {
     const title = msg.text.trim();
-
-    if (!title) {
-      return bot.sendMessage(chatId, "⚠️ Название дела не может быть пустым.");
+    if (!title) return bot.sendMessage(chatId, "⚠️ Название дела не может быть пустым.");
+    if (state.action === "waiting_for_todo_date_title") {
+      userStates.set(telegramId, { action: "waiting_for_todo_date", title });
+      calendar.startNavCalendar(msg);
+      return;
     }
-
-    // Пытаемся создать дело
     try {
-      const response = await axios.post(`${API_URL}/todo`, {
-        telegramId,
-        title,
-        date: new Date().toISOString(),
-      });
-
-      if (!response.data?.success) {
-        throw new Error("Backend вернул ошибку");
-      }
-
-      // Очищаем память бота для текущего пользователя
-      userStates.delete(telegramId);
-
-      bot.sendMessage(
-        chatId,
-        `✅ Дело создано:
-
-${title}`,
-        getMainKeyboard(),
-      );
+      await createTodo(chatId, telegramId, title, dateWithOffset(0));
     } catch (err) {
       console.error("Ошибка создания дела:", err.response?.data || err.message);
-
-      // Очищаем память бота для текущего пользователя
       userStates.delete(telegramId);
-
-      bot.sendMessage(chatId, "⚠️ Не удалось создать дело.", getMainKeyboard());
+      await bot.sendMessage(chatId, "⚠️ Не удалось создать дело.", getMainKeyboard());
     }
-
     return;
   }
 
-  // Неизвестное сообщение
-  bot.sendMessage(
-    chatId,
-    "Я понимаю только команды и кнопки 😄\nПопробуйте /help",
-  );
+  if (state?.action === "editing_todo_title") {
+    const title = msg.text.trim();
+    if (!title) return bot.sendMessage(chatId, "⚠️ Название дела не может быть пустым.");
+    try {
+      const response = await axios.put(`${API_URL}/todo/${state.todoId}`, { title });
+      const todo = response.data?.data || { id: state.todoId, title };
+      userStates.delete(telegramId);
+      await bot.sendMessage(chatId, "✅ Дело обновлено.", getMainKeyboard());
+      await bot.editMessageText(todoText(todo), {
+        chat_id: chatId,
+        message_id: state.messageId,
+        reply_markup: { inline_keyboard: todoButtons(todo) },
+      });
+    } catch (err) {
+      console.error("Ошибка редактирования дела:", err.response?.data || err.message);
+      userStates.delete(telegramId);
+      await bot.sendMessage(chatId, "⚠️ Не удалось обновить дело.", getMainKeyboard());
+    }
+    return;
+  }
+
+  await bot.sendMessage(chatId, "Я понимаю только команды и кнопки 😄\nПопробуйте /help");
 });
 
-// Обработка inline-кнопок
+// Обработка календаря и inline-кнопок.
 bot.on("callback_query", async (query) => {
-  const callbackData = query.data;
+  const chatId = query.message?.chat?.id;
+  if (!chatId) return;
 
-  if (!callbackData?.startsWith("todo:done:")) {
+  if (query.message.message_id === calendar.chats.get(chatId)) {
+    const selectedDate = calendar.clickButtonCalendar(query);
+    await bot.answerCallbackQuery(query.id);
+    if (selectedDate === -1) return;
+
+    const telegramId = String(query.from.id);
+    const state = userStates.get(telegramId);
+    try {
+      if (state?.action === "waiting_for_todo_date") {
+        await createTodo(chatId, telegramId, state.title, selectedDate);
+      } else if (state?.action === "editing_todo_date") {
+        await axios.put(`${API_URL}/todo/${state.todoId}`, { dueDate: selectedDate });
+        userStates.delete(telegramId);
+        await bot.sendMessage(chatId, "✅ Дата дела обновлена.", getMainKeyboard());
+      }
+    } catch (err) {
+      console.error("Ошибка сохранения даты:", err.response?.data || err.message);
+      userStates.delete(telegramId);
+      await bot.sendMessage(chatId, "⚠️ Не удалось сохранить дату.", getMainKeyboard());
+    }
     return;
   }
 
-  const chatId = query.message.chat.id;
+  const [prefix, action, todoId] = (query.data || "").split(":");
+  if (prefix !== "todo" || !action || !todoId) return;
+  const telegramId = String(query.from.id);
   const messageId = query.message.message_id;
-  const todoId = callbackData.split(":")[2];
 
   try {
-    await axios.put(`${API_URL}/todo/${todoId}`, {
-      finishedAt: new Date().toISOString(),
-    });
-
-    // Убираем индикатор загрузки после нажатия
+    if (action === "done") {
+      await axios.put(`${API_URL}/todo/${todoId}`, { finishedAt: new Date().toISOString() });
+      await bot.editMessageText(`✅ ${todoTitleFromMessage(query.message.text)}`, {
+        chat_id: chatId,
+        message_id: messageId,
+        reply_markup: { inline_keyboard: [] },
+      });
+    } else if (action === "edit") {
+      userStates.set(telegramId, { action: "editing_todo_title", todoId, messageId });
+      await bot.sendMessage(chatId, "✏️ Введи новый текст дела:", getBackKeyboard());
+    } else if (action === "date") {
+      userStates.set(telegramId, {
+        action: "editing_todo_date",
+        todoId,
+        messageId,
+        title: todoTitleFromMessage(query.message.text),
+      });
+      await bot.sendMessage(chatId, "📅 Выбери новую дату:", getBackKeyboard());
+      calendar.startNavCalendar({ chat: { id: chatId } });
+    } else if (action === "delete") {
+      await axios.delete(`${API_URL}/todo/${todoId}`);
+      await bot.deleteMessage(chatId, messageId);
+    }
     await bot.answerCallbackQuery(query.id);
-
-    // Корректируем текст сообщения
-    const parts = query.message.text.trim().split(/\s+/);
-    parts.shift();
-    const newText = `✅ ${parts.join(" ")}`;
-
-    // Обновляем текст сообщения
-    await bot.editMessageText(newText, {
-      chat_id: chatId,
-      message_id: messageId,
-    });
   } catch (err) {
-    console.error("Ошибка выполнения дела:", err.response?.data || err.message);
-
-    await bot.answerCallbackQuery(query.id, {
-      text: "Не удалось выполнить дело",
-      show_alert: true,
-    });
+    console.error("Ошибка изменения дела:", err.response?.data || err.message);
+    await bot.answerCallbackQuery(query.id, { text: "Не удалось изменить дело", show_alert: true });
   }
 });
