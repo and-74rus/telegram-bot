@@ -87,7 +87,7 @@ if (MODE === "polling") {
   });
 
   const PORT = process.env.PORT || 3000;
-  app.listen(PORT, async () => {
+  app.listen(PORT, "127.0.0.1", async () => {
     console.log(`🌐 Сервер запущен на порту ${PORT}`);
 
     // Удаляем старый webhook и ставим новый
