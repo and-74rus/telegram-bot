@@ -277,15 +277,35 @@ bot.onText(/\/delete/, async (msg) => {
 });
 
 const pad = (value) => String(value).padStart(2, "0");
-const dateWithOffset = (days) => {
-  const date = new Date();
-  date.setDate(date.getDate() + days);
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+const MOSCOW_TIME_ZONE = "Europe/Moscow";
+const moscowDateTimeFormatter = new Intl.DateTimeFormat("en-GB", {
+  timeZone: MOSCOW_TIME_ZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+const getMoscowParts = (date = new Date()) =>
+  Object.fromEntries(
+    moscowDateTimeFormatter.formatToParts(date)
+      .filter(({ type }) => type !== "literal")
+      .map(({ type, value }) => [type, Number(value)]),
+  );
+
+const moscowDateWithOffset = (days = 0) => {
+  const { year, month, day } = getMoscowParts();
+  const date = new Date(Date.UTC(year, month - 1, day + days));
+  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`;
 };
+
+const dateWithOffset = (days) => moscowDateWithOffset(days);
 const dateOneYearAhead = () => {
-  const date = new Date();
-  date.setFullYear(date.getFullYear() + 1);
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  const { year, month, day } = getMoscowParts();
+  const date = new Date(Date.UTC(year + 1, month - 1, day));
+  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`;
 };
 
 const closeCalendar = async (chatId) => {
@@ -321,14 +341,17 @@ const todoTitleFromMessage = (text) => {
   return parts.join(" ");
 };
 
-const sendTodos = async (chatId, telegramId, date, emptyMessage) => {
+const loadTodos = async (telegramId, date) => {
   const response = await axios.get(`${API_URL}/todo`, {
     params: { telegramId, date, sort: "asc" },
   });
   if (!response.data?.success || !Array.isArray(response.data.data)) {
     throw new Error("Некорректный ответ API");
   }
-  const todos = response.data.data;
+  return response.data.data;
+};
+
+const sendTodoList = async (chatId, todos, emptyMessage) => {
   if (todos.length === 0) {
     return bot.sendMessage(chatId, emptyMessage, getMainKeyboard());
   }
@@ -338,6 +361,55 @@ const sendTodos = async (chatId, telegramId, date, emptyMessage) => {
     });
   }
 };
+
+const sendTodos = async (chatId, telegramId, date, emptyMessage) => {
+  const todos = await loadTodos(telegramId, date);
+  return sendTodoList(chatId, todos, emptyMessage);
+};
+
+let lastScheduledReminderDate = null;
+
+const sendScheduledReminders = async () => {
+  const { year, month, day, hour, minute } = getMoscowParts();
+  // The 30-second interval can start just after the first minute boundary.
+  // Allow the first two minutes of the 09:00 hour so a restart at 09:00:xx
+  // does not skip the reminder entirely.
+  if (hour !== 9 || minute > 1) return;
+
+  const today = `${year}-${pad(month)}-${pad(day)}`;
+  if (lastScheduledReminderDate === today) return;
+  lastScheduledReminderDate = today;
+
+  try {
+    const response = await axios.get(`${API_URL}/users`);
+    if (!response.data?.success || !Array.isArray(response.data.data)) {
+      throw new Error("Некорректный ответ API пользователей");
+    }
+
+    for (const user of response.data.data) {
+      try {
+        const todos = await loadTodos(user.telegramId, today);
+        const activeTodos = todos.filter((todo) => !todo.finishedAt);
+        if (activeTodos.length === 0) continue;
+
+        await bot.sendMessage(
+          user.telegramId,
+          "🌅 Доброе утро! Вот твои дела на сегодня. Пусть день будет продуктивным!",
+        );
+        await sendTodoList(user.telegramId, activeTodos, "📭 На сегодня дел нет.");
+      } catch (error) {
+        console.error(
+          `Ошибка утреннего напоминания для ${user.telegramId}:`,
+          error.response?.data || error.message,
+        );
+      }
+    }
+  } catch (error) {
+    console.error("Ошибка планировщика утренних напоминаний:", error.response?.data || error.message);
+  }
+};
+
+setInterval(sendScheduledReminders, 30_000);
 
 const createTodo = async (chatId, telegramId, title, date) => {
   await axios.post(`${API_URL}/todo`, { telegramId, title, date });
